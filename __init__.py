@@ -1,6 +1,6 @@
-"""Optional ComfyUI node. Importing it neither builds code nor patches a model."""
+"""Optional ComfyUI nodes for NVIDIA Blackwell acceleration. Importing neither builds code nor patches models."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 
 class BlackwellPhaseOne:
@@ -30,5 +30,32 @@ class BlackwellPhaseOne:
         )
 
 
-NODE_CLASS_MAPPINGS = {"BlackwellPhaseOne": BlackwellPhaseOne}
-NODE_DISPLAY_NAME_MAPPINGS = {"BlackwellPhaseOne": "Blackwell Accelerate (v0.2.1)"}
+class BlackwellH3MixedVAE:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"vae": ("VAE",)},
+            "optional": {
+                "enabled": ("BOOLEAN", {"default": False}),
+                "batch_tiles": ("INT", {"default": 4, "min": 1, "max": 16}),
+            },
+        }
+
+    RETURN_TYPES = ("VAE",)
+    CATEGORY = "experimental/blackwell"
+    FUNCTION = "apply"
+
+    def apply(self, vae, enabled=False, batch_tiles=4):
+        from .h3_vae import wrap_comfy_vae
+
+        return (wrap_comfy_vae(vae, enabled=enabled, batch_tiles=batch_tiles),)
+
+
+NODE_CLASS_MAPPINGS = {
+    "BlackwellPhaseOne": BlackwellPhaseOne,
+    "BlackwellH3MixedVAE": BlackwellH3MixedVAE,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "BlackwellPhaseOne": "Blackwell Accelerate (v0.3.0)",
+    "BlackwellH3MixedVAE": "Blackwell H3 Mixed-Precision VAE (v0.3.0)",
+}
