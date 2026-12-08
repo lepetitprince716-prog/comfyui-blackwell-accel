@@ -63,7 +63,13 @@ class _TinyH3Block(nn.Module):
         self.scale2 = nn.Parameter(torch.full((d,), 0.25))
 
 
-def _fp32_block_ref(blk, h):
+def _make_rope_table(B: int, S: int, pairs: int) -> torch.Tensor:
+    angles = torch.linspace(0.0, 1.5, B * S * pairs, dtype=torch.float32).reshape(B, S, pairs)
+    c, s = torch.cos(angles), torch.sin(angles)
+    return torch.stack([c, -s, s, c], dim=-1).reshape(B, S, 1, pairs, 2, 2).to(torch.float16)
+
+
+def _fp32_block_ref(blk, h, rope=None, rot_dim: int = 0):
     B, S, _ = h.shape
     h_n1 = F.rms_norm(h, (h.shape[-1],), blk.norm1.weight, blk.norm1.eps)
     qkv = blk.attn.to_qkv(h_n1).view(B, S, -1, 3 * blk.attn.dim_head)
@@ -72,6 +78,9 @@ def _fp32_block_ref(blk, h):
     w_k = blk.attn.norm_k.weight.float() if blk.attn.norm_k.weight is not None else None
     q = F.rms_norm(q, (q.shape[-1],), w_q, blk.attn.norm_q.eps)
     k = F.rms_norm(k, (k.shape[-1],), w_k, blk.attn.norm_k.eps)
+    if rope is not None and rot_dim > 0:
+        q = h3_vae._apply_split_half_rope(q, rope, rot_dim)
+        k = h3_vae._apply_split_half_rope(k, rope, rot_dim)
     a_out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
     a_out = a_out.transpose(1, 2).reshape(B, S, -1)
     h = torch.addcmul(h, blk.scale1, blk.attn.to_out(a_out))
@@ -99,9 +108,9 @@ def test_h3_mixed_vae_block_preserves_fp32_residual_parity():
     assert blk.norm1.weight.dtype == torch.float32
 
     h = torch.randn((2, 16, 32), dtype=torch.float32)
-    rope = torch.zeros((2, 16, 1, 8, 2), dtype=torch.float16)
+    rope = _make_rope_table(2, 16, 8)
     with torch.no_grad():
-        ref = _fp32_block_ref(blk, h)
+        ref = _fp32_block_ref(blk, h, rope=rope, rot_dim=16)
         got = h3_vae.decode_block_mixed_fp32_residual(blk, h, rope, rot_dim=16)
 
     assert got.dtype == torch.float32
@@ -113,7 +122,7 @@ def test_h3_mixed_vae_refuses_fp16_accumulation(monkeypatch):
     fake_mod = SimpleNamespace(decoder=SimpleNamespace(transformer_blocks=[blk]))
     h3_vae.prepare_h3_mixed_vae_module(fake_mod)
     h = torch.randn((1, 8, 32), dtype=torch.float32)
-    rope = torch.zeros((1, 8, 1, 8, 2), dtype=torch.float16)
+    rope = _make_rope_table(1, 8, 8)
     fake_matmul = SimpleNamespace(allow_fp16_accumulation=True)
     monkeypatch.setattr(torch.backends.cuda, "matmul", fake_matmul)
     with pytest.raises(RuntimeError, match="allow_fp16_accumulation"):
@@ -131,9 +140,9 @@ def test_h3_mixed_vae_handles_fp16_weights_and_non_affine_qk_norm():
     blk.attn.norm_q = nn.RMSNorm(blk.attn.dim_head, eps=1e-5, elementwise_affine=False)
     blk.attn.norm_k = nn.RMSNorm(blk.attn.dim_head, eps=1e-5, elementwise_affine=False)
     h = torch.randn((2, 16, 32), dtype=torch.float32)
-    rope = torch.zeros((2, 16, 1, 8, 2), dtype=torch.float16)
+    rope = _make_rope_table(2, 16, 8)
     with torch.no_grad():
-        ref = _fp32_block_ref(blk, h)
+        ref = _fp32_block_ref(blk, h, rope=rope, rot_dim=16)
     # Simulate ComfyUI loading minimax_h3_image_vae_fp16.safetensors in float16.
     blk.half()
     fake_mod = SimpleNamespace(decoder=SimpleNamespace(transformer_blocks=[blk]))
