@@ -175,3 +175,91 @@ def test_triton_exact_lora_a_declines_cpu_gracefully():
     x = torch.randn((16, 32), dtype=torch.float32)
     down = torch.randn((8, 32), dtype=torch.float32)
     assert tk.triton_exact_lora_a(x, down) is None
+
+
+def test_fallback_rms_rope_rotates_split_half():
+    blk = SimpleNamespace(attn=SimpleNamespace(norm_q=nn.RMSNorm(8, eps=1e-5, elementwise_affine=False), norm_k=nn.RMSNorm(8, eps=1e-5, elementwise_affine=False)))
+    w16 = {"qks": None, "norm_q_w": None, "norm_k_w": None}
+    q = torch.tensor([[[[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]]]], dtype=torch.float16)
+    k = torch.tensor([[[[2.0, 1.0, 4.0, 3.0, 6.0, 5.0, 8.0, 7.0]]]], dtype=torch.float16)
+    # 90-degree rotation (cos=0, sin=1): [[0, -1], [1, 0]] @ [x1, x2] = [-x2, x1] on rot_dim=4 (pairs=2)
+    angles = torch.full((1, 1, 2), torch.pi / 2.0, dtype=torch.float32)
+    c, s = torch.cos(angles), torch.sin(angles)
+    rope = torch.stack([c, -s, s, c], dim=-1).reshape(1, 1, 1, 2, 2, 2).to(torch.float16)
+
+    q_out, k_out = h3_vae._apply_rms_rope(q, k, rope, blk, w16, rot_dim=4)
+    q_norm = torch.nn.functional.rms_norm(q.float(), (8,), None, 1e-5).to(torch.float16)
+    expected_q = torch.cat([-q_norm[..., 2:4], q_norm[..., 0:2], q_norm[..., 4:]], dim=-1)
+    assert torch.allclose(q_out, expected_q, atol=1e-2)
+    assert not torch.allclose(q_out[..., :4], q_norm[..., :4], atol=1e-2)
+    assert torch.allclose(k_out[..., 4:], torch.nn.functional.rms_norm(k.float(), (8,), None, 1e-5).to(torch.float16)[..., 4:], atol=1e-2)
+
+
+def test_clear_h3_mixed_vae_cache_and_wrap_release(monkeypatch):
+    blk = SimpleNamespace(
+        norm1=nn.RMSNorm(8, eps=1e-5),
+        norm2=nn.RMSNorm(8, eps=1e-5),
+        scale1=torch.ones(8),
+        scale2=torch.ones(8),
+        attn=SimpleNamespace(
+            dim_head=4,
+            to_qkv=nn.Linear(8, 24),
+            to_out=nn.Linear(8, 8),
+            norm_q=nn.RMSNorm(4, eps=1e-5, elementwise_affine=False),
+            norm_k=nn.RMSNorm(4, eps=1e-5, elementwise_affine=False),
+            qk_norm_scale=torch.ones(4),
+        ),
+        ff=SimpleNamespace(w1=nn.Linear(8, 32), w2=nn.Linear(16, 8)),
+    )
+    mod = SimpleNamespace(
+        decoder=SimpleNamespace(transformer_blocks=[blk]),
+        post_quant_conv=nn.Conv2d(4, 4, 1),
+        still_frame=0,
+    )
+    h3_vae.prepare_h3_mixed_vae_module(mod)
+    assert hasattr(blk, "_blackwell_v2_fp16") and hasattr(mod, "_blackwell_v2_rope_cache")
+    h3_vae.clear_h3_mixed_vae_cache(mod)
+    assert not hasattr(blk, "_blackwell_v2_fp16") and not hasattr(mod, "_blackwell_v2_rope_cache")
+
+    class _Shim:
+        ndim = 5
+        shape = (1, 4, 1, 2, 2)
+        device = torch.device("cpu")
+
+        def __getitem__(self, item):
+            return self
+
+        def to(self, **kwargs):
+            return torch.zeros((1, 4, 1, 2, 2), dtype=torch.float32)
+
+    def _fake_decode(m, z_b, *, batch_tiles=4):
+        h3_vae.prepare_h3_mixed_vae_module(m)
+        m._blackwell_v2_rope_cache[("k",)] = torch.ones(1)
+        return torch.zeros((1, 3, 1, 4, 4), dtype=torch.float32)
+
+    fake_vae = SimpleNamespace(
+        first_stage_model=mod,
+        device=SimpleNamespace(type="cuda"),
+        output_device=torch.device("cpu"),
+        patcher=None,
+        decode=lambda x: x,
+    )
+    wrapped = h3_vae.wrap_comfy_vae(fake_vae, enabled=True)
+
+    monkeypatch.setattr(h3_vae, "decode_h3_vae_mixed", _fake_decode)
+    out = wrapped.decode(_Shim())
+    assert tuple(out.shape) == (1, 1, 4, 4, 3)
+    assert not hasattr(blk, "_blackwell_v2_fp16") and not hasattr(mod, "_blackwell_v2_rope_cache")
+
+    def _boom_decode(m, z_b, *, batch_tiles=4):
+        h3_vae.prepare_h3_mixed_vae_module(m)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(h3_vae, "decode_h3_vae_mixed", _boom_decode)
+    try:
+        wrapped.decode(_Shim())
+    except RuntimeError as e:
+        assert "boom" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert not hasattr(blk, "_blackwell_v2_fp16") and not hasattr(mod, "_blackwell_v2_rope_cache")

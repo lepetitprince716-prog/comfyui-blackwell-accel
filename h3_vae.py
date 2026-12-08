@@ -66,11 +66,41 @@ def prepare_h3_mixed_vae_module(vae_mod, device=None):
     return vae_mod
 
 
+def clear_h3_mixed_vae_cache(vae_mod) -> None:
+    """Release cached FP16/FP32 block weights and RoPE tables so ComfyUI offload frees all VRAM."""
+    dec = getattr(vae_mod, "decoder", None)
+    blocks = getattr(dec, "transformer_blocks", None) or ()
+    for blk in blocks:
+        if hasattr(blk, "_blackwell_v2_fp16"):
+            delattr(blk, "_blackwell_v2_fp16")
+    if hasattr(vae_mod, "_blackwell_v2_rope_cache"):
+        vae_mod._blackwell_v2_rope_cache.clear()
+        delattr(vae_mod, "_blackwell_v2_rope_cache")
+
+
 def _ensure_prepared_for_device(vae_mod, device: torch.device) -> None:
     blocks = vae_mod.decoder.transformer_blocks
     w16 = getattr(blocks[0], "_blackwell_v2_fp16", None)
     if w16 is None or w16.get("device") != device:
         prepare_h3_mixed_vae_module(vae_mod, device=device)
+
+
+def _apply_split_half_rope(x: torch.Tensor, rope: torch.Tensor, rot_dim: int) -> torch.Tensor:
+    """Apply split-half 2x2 rotary table [B, S, 1, pairs, 2, 2] to x[..., :rot_dim]."""
+    half = rot_dim // 2
+    if half <= 0:
+        return x
+    x_rot = x[..., :rot_dim].float()
+    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+    r = rope.float()
+    cos = r[..., 0, 0]
+    sin = r[..., 1, 0]
+    y1 = x1 * cos - x2 * sin
+    y2 = x1 * sin + x2 * cos
+    rotated = torch.cat((y1, y2), dim=-1).to(x.dtype)
+    if rot_dim < x.shape[-1]:
+        return torch.cat((rotated, x[..., rot_dim:]), dim=-1)
+    return rotated
 
 
 def _apply_rms_rope(q: torch.Tensor, k: torch.Tensor, rope_f16: torch.Tensor, blk, w16: dict, rot_dim: int):
@@ -86,8 +116,10 @@ def _apply_rms_rope(q: torch.Tensor, k: torch.Tensor, rope_f16: torch.Tensor, bl
     # Pure PyTorch fallback for CPU / non-comfy_kitchen environments.
     q_n = F.rms_norm(q.float(), (q.shape[-1],), w16.get("norm_q_w"), blk.attn.norm_q.eps).to(q.dtype)
     k_n = F.rms_norm(k.float(), (k.shape[-1],), w16.get("norm_k_w"), blk.attn.norm_k.eps).to(k.dtype)
-    if hasattr(blk.attn, "apply_rope"):
-        return blk.attn.apply_rope(q_n, rope_f16), blk.attn.apply_rope(k_n, rope_f16)
+    if rope_f16 is not None and rot_dim > 0:
+        if hasattr(blk.attn, "apply_rope"):
+            return blk.attn.apply_rope(q_n, rope_f16), blk.attn.apply_rope(k_n, rope_f16)
+        return _apply_split_half_rope(q_n, rope_f16, rot_dim), _apply_split_half_rope(k_n, rope_f16, rot_dim)
     return q_n, k_n
 
 
@@ -324,10 +356,13 @@ def wrap_comfy_vae(vae, *, enabled: bool = True, batch_tiles: int = 4):
 
         output_device = getattr(vae, "output_device", torch.device("cpu"))
         outs = []
-        for b in range(z_in.shape[0]):
-            z_b = z_in[b : b + 1].to(device=target_device, dtype=torch.float32)
-            pix = decode_h3_vae_mixed(mod, z_b, batch_tiles=batch_tiles)
-            outs.append(pix.to(device=output_device).movedim(1, -1))
+        try:
+            for b in range(z_in.shape[0]):
+                z_b = z_in[b : b + 1].to(device=target_device, dtype=torch.float32)
+                pix = decode_h3_vae_mixed(mod, z_b, batch_tiles=batch_tiles)
+                outs.append(pix.to(device=output_device).movedim(1, -1))
+        finally:
+            clear_h3_mixed_vae_cache(mod)
         return torch.cat(outs, dim=0)
 
     cloned.decode = _decode
