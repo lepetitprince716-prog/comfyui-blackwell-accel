@@ -579,3 +579,67 @@ def active(patcher):
         yield patcher
     finally:
         patcher.eject_model()
+
+
+def exact_lora_a(x, down_weight, *, mode="stock", rank=0, world=1, chunk_m=2048, scratch=None):
+    """Row-count-invariant LoRA-A projection for multi-rank sequence-parallel inference."""
+    if mode == "stock":
+        return F.linear(x, down_weight)
+    if mode == "aligned_full_m":
+        if world <= 1:
+            return F.linear(x, down_weight)
+        orig_shape = x.shape[:-1]
+        k = x.size(-1)
+        x2 = x.reshape(-1, k)
+        m_local = x2.size(0)
+        m_full = m_local * world
+        buf_key = (m_full, k, x.device, x.dtype)
+        buf = scratch.get(buf_key) if scratch is not None else None
+        if buf is None:
+            buf = torch.zeros((m_full, k), device=x.device, dtype=x.dtype)
+            if scratch is not None:
+                scratch.clear()
+                scratch[buf_key] = buf
+        else:
+            buf.zero_()
+        start = rank * m_local
+        buf[start : start + m_local].copy_(x2)
+        return F.linear(buf, down_weight)[start : start + m_local].contiguous().reshape(*orig_shape, down_weight.size(0))
+    if mode == "chunk_m":
+        orig_shape = x.shape[:-1]
+        k = x.size(-1)
+        x2 = x.reshape(-1, k)
+        m = x2.size(0)
+        r = down_weight.size(0)
+        if m <= chunk_m:
+            return F.linear(x2, down_weight).reshape(*orig_shape, r)
+        out = torch.empty((m, r), device=x.device, dtype=x.dtype)
+        for lo in range(0, m, chunk_m):
+            hi = min(lo + chunk_m, m)
+            out[lo:hi] = F.linear(x2[lo:hi], down_weight)
+        return out.reshape(*orig_shape, r)
+    if mode == "triton_exact":
+        out = tk.triton_exact_lora_a(x, down_weight)
+        if out is not None:
+            return out
+        return exact_lora_a(x, down_weight, mode="chunk_m", chunk_m=chunk_m)
+    raise ValueError(f"unsupported lora_a mode: {mode}")
+
+
+def stack_bypass_lora_injections(patcher, new_injections, key="bypass_lora"):
+    """Append bypass LoRA injections and wrap with LIFO ejection for ComfyUI <= v0.46.0."""
+    from comfy.patcher_extension import PatcherInjection
+
+    prev = list(patcher.get_injections(key) or [])
+    combined = tuple(prev + list(new_injections))
+
+    def _inject(p):
+        for inj in combined:
+            inj.inject(p)
+
+    def _eject(p):
+        for inj in reversed(combined):
+            inj.eject(p)
+
+    patcher.set_injections(key, [PatcherInjection(_inject, _eject)])
+    return patcher

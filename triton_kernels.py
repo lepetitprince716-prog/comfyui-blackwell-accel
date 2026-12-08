@@ -57,6 +57,10 @@ def reference_situ(y):
     return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
 
 
+def reference_lora_a(x, down_weight):
+    return F.linear(x, down_weight)
+
+
 if triton is not None:
 
     @triton.jit
@@ -179,6 +183,51 @@ if triton is not None:
         mul = libdevice.add_rn(1.0, m).to(t).to(tl.float32)
         prod = libdevice.mul_rn(h, mul).to(t).to(tl.float32)
         tl.store(OUT + row * D + col, libdevice.add_rn(prod, s).to(t), valid)
+
+    @triton.jit
+    def _exact_lora_a(
+        X,
+        W,
+        OUT,
+        M,
+        K: tl.constexpr,
+        R: tl.constexpr,
+        SX0: tl.constexpr,
+        SX1: tl.constexpr,
+        SW0: tl.constexpr,
+        SW1: tl.constexpr,
+        SO0: tl.constexpr,
+        SO1: tl.constexpr,
+        BM: tl.constexpr,
+        BR: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_r = tl.program_id(1).to(tl.int64)
+        m = pid_m * BM + tl.arange(0, BM)
+        r = pid_r * BR + tl.arange(0, BR)
+        m_mask = m < M
+        r_mask = r < R
+        acc = tl.full((BM, BR), 0.0, tl.float32)
+        for k0 in range(0, K, BK):
+            k = k0 + tl.arange(0, BK)
+            k_mask = k < K
+            a = tl.load(
+                X + m[:, None] * SX0 + k[None, :] * SX1,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                W + r[:, None] * SW0 + k[None, :] * SW1,
+                mask=r_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")
+        tl.store(
+            OUT + m[:, None] * SO0 + r[None, :] * SO1,
+            acc.to(OUT.dtype.element_ty),
+            mask=m_mask[:, None] & r_mask[None, :],
+        )
 
 
 def _terms_valid(base, tensors, starts, scales, native):
@@ -338,6 +387,53 @@ def triton_fused_h3_rms_modulate(x, weight, shift, scale, eps, *, out=None):
                 enable_fp_fusion=False,
             )
     return out
+
+
+def triton_exact_lora_a(x, down_weight):
+    """Deterministic non-split-K LoRA-A GEMM invariant to row count M across sharded ranks."""
+    if (
+        not available(x)
+        or x.dtype not in DTYPES
+        or down_weight.ndim != 2
+        or down_weight.device != x.device
+        or down_weight.dtype != x.dtype
+        or down_weight.layout != torch.strided
+    ):
+        return None
+    k = x.size(-1)
+    r, wk = down_weight.shape
+    if wk != k or r < 1:
+        return None
+    orig_shape = x.shape[:-1]
+    x2 = x.reshape(-1, k).contiguous()
+    w2 = down_weight.contiguous()
+    m = x2.size(0)
+    out = torch.empty((m, r), device=x.device, dtype=x.dtype)
+    if m:
+        bm = 32
+        br = max(16, min(64, triton.next_power_of_2(r)))
+        bk = 64
+        with torch.cuda.device(x.device):
+            _exact_lora_a[(triton.cdiv(m, bm), triton.cdiv(r, br))](
+                x2,
+                w2,
+                out,
+                m,
+                k,
+                r,
+                x2.stride(0),
+                x2.stride(1),
+                w2.stride(0),
+                w2.stride(1),
+                out.stride(0),
+                out.stride(1),
+                bm,
+                br,
+                bk,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+    return out.reshape(*orig_shape, r)
 
 
 @torch.inference_mode()
