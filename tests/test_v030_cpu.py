@@ -272,3 +272,33 @@ def test_clear_h3_mixed_vae_cache_and_wrap_release(monkeypatch):
     else:
         raise AssertionError("expected RuntimeError")
     assert not hasattr(blk, "_blackwell_v2_fp16") and not hasattr(mod, "_blackwell_v2_rope_cache")
+
+
+def test_decode_h3_vae_mixed_preserves_batch_dim_gt_1(monkeypatch):
+    seen_vals = []
+    orig = h3_vae.decode_h3_vae_mixed
+
+    def _spy(vae_mod, z_norm, *, batch_tiles=4, rank=0, world=1, strict_fp16_acc=False):
+        if z_norm.shape[0] > 1:
+            return orig(
+                vae_mod,
+                z_norm,
+                batch_tiles=batch_tiles,
+                rank=rank,
+                world=world,
+                strict_fp16_acc=strict_fp16_acc,
+            )
+        v = float(z_norm[0, 0, 0, 0, 0])
+        seen_vals.append(v)
+        return None if (world == 2 and rank == 1) else torch.full((1, 3, 1, 2, 2), v)
+
+    monkeypatch.setattr(h3_vae, "decode_h3_vae_mixed", _spy)
+    z = torch.stack([torch.full((4, 1, 2, 2), 1.0), torch.full((4, 1, 2, 2), 2.0)], dim=0)
+    out = h3_vae.decode_h3_vae_mixed(SimpleNamespace(), z)
+    assert seen_vals == [1.0, 2.0]
+    assert tuple(out.shape) == (2, 3, 1, 2, 2)
+    assert torch.all(out[0] == 1.0) and torch.all(out[1] == 2.0)
+
+    seen_vals.clear()
+    out_r1 = h3_vae.decode_h3_vae_mixed(SimpleNamespace(), z, rank=1, world=2)
+    assert out_r1 is None and seen_vals == [1.0, 2.0]

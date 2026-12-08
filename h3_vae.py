@@ -178,6 +178,19 @@ def decode_h3_vae_mixed(
     strict_fp16_acc: bool = False,
 ):
     """Exact-geometry tile decoder for MiniMax-H3-Image VAE (supports world=1 and world=2)."""
+    if z_norm.shape[0] > 1:
+        outs = [
+            decode_h3_vae_mixed(
+                vae_mod,
+                z_norm[b : b + 1],
+                batch_tiles=batch_tiles,
+                rank=rank,
+                world=world,
+                strict_fp16_acc=strict_fp16_acc,
+            )
+            for b in range(z_norm.shape[0])
+        ]
+        return None if (world == 2 and rank == 1) else torch.cat(outs, dim=0)
     if strict_fp16_acc and getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False):
         raise RuntimeError(
             "torch.backends.cuda.matmul.allow_fp16_accumulation must be False for mixed-precision H3 VAE decoding"
