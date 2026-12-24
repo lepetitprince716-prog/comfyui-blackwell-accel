@@ -60,6 +60,21 @@ _EXTRAS = {
 }
 
 
+# (out_features, in_features) of the quantized linear layers in each block
+H3_DIMS = {
+    "attn.qkv_proj": (21504, 5376),
+    "attn.out_proj": (5376, 7168),
+    "mlp.fc1": (28672, 5376),
+    "mlp.fc2": (5376, 14336),
+}
+MOSS_DIMS = {
+    "proj.qkv": (9216, 3072),
+    "proj.o": (3072, 3072),
+    "proj.ffn_up_gate": (16384, 3072),
+    "proj.ffn_down": (3072, 8192),
+}
+
+
 def native_sources(features):
     """Resolve the actual imported reference; a version string cannot distinguish the slice patch."""
     modules = [
@@ -224,8 +239,6 @@ class NativeGraph:
             "wrong production model",
         )
         if production:
-            from .roofline_check import H3_DIMS, MOSS_DIMS
-
             for i, block in enumerate(unet.layers if is_moss else unet.blocks):
                 for name, shape in (MOSS_DIMS if is_moss else H3_DIMS).items():
                     layer = block.get_submodule(name)

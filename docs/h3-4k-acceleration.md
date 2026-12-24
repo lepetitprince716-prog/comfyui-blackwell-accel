@@ -4,6 +4,8 @@ Generating a single 4096×4096 image with the stock MiniMax-H3-Image pipeline ta
 
 These timings cover cached text embeddings through decoded RGB output. On a single Spark, the speedup is 1.13×.
 
+This repository contains the decoder and the model loader. It does not contain the script that splits denoising across two Sparks, so the two-node results on this page cannot be repeated with it.
+
 ## Where the time goes
 
 A 4096×4096 image holds 16.8 million pixels. MiniMax-H3-Image runs six sampling steps through a 50-layer diffusion Transformer (DiT), then decodes the latents into pixels with a 24-layer ViT decoder. In the stock configuration (BF16 DiT and FP32 decoder), 76.95 seconds of the 89.75-second total go to denoising, and 12.80 seconds go to decoding.
@@ -45,9 +47,7 @@ Across 28 test scenes, both single-node and dual-node denoising produce bit-iden
 
 ## Supported configurations
 
-This pipeline targets NVIDIA DGX Spark (GB10). A single Spark gets the decoder speedup via `BlackwellH3MixedVAE`; accelerating denoising requires two Sparks linked directly over 200G RoCE.
-
-Dual-node inference is supported for square images, standard non-square resolutions, and square images with LoRAs. Dual-node portrait inference with LoRAs is not supported in this release.
+This pipeline targets NVIDIA DGX Spark (GB10). A single Spark gets the decoder speedup via `BlackwellH3MixedVAE`. The two-node results were measured on two Sparks linked directly over 200G RoCE.
 
 ## Methodology
 
