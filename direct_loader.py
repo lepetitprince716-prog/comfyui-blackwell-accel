@@ -26,7 +26,10 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 import torch
 
-from .span_loader import direct_span
+if __package__ in (None, ""):
+    from span_loader import direct_span
+else:
+    from .span_loader import direct_span
 
 MIN_BYTES = 256 << 20
 CHUNK = 16 << 20

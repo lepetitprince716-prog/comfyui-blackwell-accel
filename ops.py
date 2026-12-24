@@ -472,14 +472,22 @@ def accelerate(
     from comfy.patcher_extension import PatcherInjection
     from comfy.weight_adapter.bypass import BypassForwardHook
 
-    if comfyui_version.__version__ != "0.46.0" or model.is_injected or model.get_attachment(KEY) is not None:
-        raise ValueError("expected an ejected, non-prototype v0.46.0 patcher")
+    if comfyui_version.__version__ != "0.46.0":
+        raise ValueError(
+            f"Blackwell Accelerate needs ComfyUI 0.46.0, but this is ComfyUI {comfyui_version.__version__}"
+        )
+    if model.is_injected or model.get_attachment(KEY) is not None:
+        raise ValueError(
+            "This model is already accelerated or is running now. Use one Blackwell Accelerate node per model"
+        )
     child = model.clone()
     child.set_attachments(KEY, Coverage())
     injection_key = "bypass_lora" if (bypass or moss_situ) and "bypass_lora" in child.injections else KEY
     wrapped = tuple(child.injections.get(injection_key, ()))
     if bypass and not wrapped:
-        raise ValueError("CONTROL_INVALID: bypass requested with no loaded native adapters")
+        raise ValueError(
+            "bypass found no LoRA. Load it with LoraLoaderBypassModelOnly and connect this node after it"
+        )
     if set(child.injections) - {injection_key, "bypass_lora"}:
         raise ValueError("conflicting injection owners: accelerate only understood native hooks")
     stacks = {}
@@ -545,12 +553,12 @@ def accelerate(
                                 or len(set(counts.values())) != 1
                             ):
                                 raise ValueError(
-                                    f"CONTROL_INVALID: incomplete Q/K/V slice stack at {name}: {counts}"
+                                    f"the LoRA covers only some of Q, K and V at {name}: {counts}"
                                 )
                         if any(
                             getattr(v, "comfy_force_forward", False) for v in m.proj.values()
                         ) and not getattr(q, "comfy_force_forward", False):
-                            raise ValueError(f"CONTROL_INVALID: missing fused QKV bypass at {name}")
+                            raise ValueError(f"bypass cannot run: no LoRA was applied to the Q/K/V layer at {name}")
             stacks[p] = stack.pop_all()
         finally:
             stack.close()
